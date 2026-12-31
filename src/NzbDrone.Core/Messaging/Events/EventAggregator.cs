@@ -15,6 +15,18 @@ namespace NzbDrone.Core.Messaging.Events
     public class EventAggregator : IEventAggregator
     {
         private const int MaxConcurrentAsyncHandlers = 32;
+
+        // Only a callback currently holding a slot may defer work to that slot.
+        // Do not flow this state to child tasks via the execution context.
+        [ThreadStatic]
+        private static DispatchScope _currentDispatch;
+
+        private sealed class DispatchScope
+        {
+            public EventAggregator Owner;
+            public Queue<Task> Pending;
+        }
+
         private readonly Logger _logger;
         private readonly IServiceFactory _serviceFactory;
         private readonly TaskFactory _taskFactory;
@@ -137,7 +149,19 @@ namespace NzbDrone.Core.Messaging.Events
             // TaskFactory otherwise permits an unbounded number of queued tasks. Each task can
             // retain an event graph and its handler dependencies until a thread-pool worker runs.
             // Acquire before scheduling so event publishers provide backpressure during bursts.
-            _asyncDispatchSlots.Wait();
+            if (_currentDispatch?.Owner != this)
+            {
+                _asyncDispatchSlots.Wait();
+            }
+            else if (!_asyncDispatchSlots.Wait(0))
+            {
+                // All slots could be publishing nested events. Let this worker drain its
+                // own follow-up work after the callback returns, without recursive calls.
+                var pending = _currentDispatch.Pending ??= new Queue<Task>();
+                pending.Enqueue(new Task(callback, TaskCreationOptions.DenyChildAttach).LogExceptions());
+                return;
+            }
+
             if (Volatile.Read(ref _asyncDispatchStopped) != 0)
             {
                 _asyncDispatchSlots.Release();
@@ -148,13 +172,28 @@ namespace NzbDrone.Core.Messaging.Events
             {
                 _taskFactory.StartNew(() =>
                 {
+                    var previous = _currentDispatch;
+                    _currentDispatch = new DispatchScope { Owner = this };
                     try
                     {
                         callback();
                     }
                     finally
                     {
-                        _asyncDispatchSlots.Release();
+                        try
+                        {
+                            // Run even if the publisher threw. Each task captures its own
+                            // execution context and faults independently of its siblings.
+                            while (_currentDispatch.Pending?.TryDequeue(out var next) == true)
+                            {
+                                next.RunSynchronously(TaskScheduler.Default);
+                            }
+                        }
+                        finally
+                        {
+                            _currentDispatch = previous;
+                            _asyncDispatchSlots.Release();
+                        }
                     }
                 }, TaskCreationOptions.PreferFairness).LogExceptions();
             }
