@@ -5,4 +5,4 @@ area: imports
 action: none
 breaking: false
 ---
-Manual imports no longer stall on the last file when concurrent cover updates or progress logging block event handlers.
+Manual imports can now finish when progress logging and concurrent cover updates would otherwise block each other.

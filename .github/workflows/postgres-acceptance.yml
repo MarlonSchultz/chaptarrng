@@ -1,9 +1,25 @@
-# ng-runner-policy: trusted-hosted-or-private-jit-v1
+# ng-runner-policy: private-jit-only-v1
 name: PostgreSQL acceptance
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' &&
+      format('action:{0}:pool:{1}', inputs.action, inputs.runner_pool) || 'action:ci:pool:private' }}
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      action:
+        description: Run acceptance on the reviewed main revision
+        required: true
+        type: choice
+        default: ci
+        options: [ci]
+      runner_pool:
+        description: Use private ephemeral JIT capacity
+        required: true
+        type: choice
+        default: private
+        options: [private]
 permissions:
   contents: read
 concurrency:
@@ -13,9 +29,7 @@ jobs:
   postgres:
     if: github.ref == 'refs/heads/main'
     name: PostgreSQL ${{ matrix.major }} migration and recovery
-    # This trusted workflow is not admitted by the shared private JIT broker;
-    # keep its hosted Linux service-container acceptance lane explicit.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(format('{{"group":"ng-shared-main-jit","labels":["self-hosted","linux","x64","ng-shared-main-chaptarrng","ng-main-run-{0}","gha-{0}-{1}-postgres-acceptance"]}}', github.run_id, strategy.job-index)) }}
     timeout-minutes: 35
     strategy:
       fail-fast: false

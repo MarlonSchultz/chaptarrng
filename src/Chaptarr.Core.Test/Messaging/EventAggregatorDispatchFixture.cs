@@ -22,32 +22,37 @@ namespace Chaptarr.Core.Test.Messaging
         }
 
         [Test]
-        public void should_dispatch_nested_events_when_all_slots_are_occupied()
+        public void should_dispatch_nested_bursts_when_all_slots_are_occupied()
         {
             const int slots = 32;
-            var timeout = TimeSpan.FromSeconds(10);
-            using var ready = new CountdownEvent(slots);
-            using var publish = new ManualResetEventSlim();
-            using var delivered = new CountdownEvent(slots);
+            const int nestedPublishesPerHandler = 256;
+            var timeout = TimeSpan.FromSeconds(15);
+            using var outerHandlersStarted = new CountdownEvent(slots);
+            using var allowNestedPublish = new ManualResetEventSlim();
+            using var innerHandlersCompleted = new CountdownEvent(slots * nestedPublishesPerHandler);
+
             var factory = new Mock<IServiceFactory>();
             var handler = new Mock<IHandleAsync<IEvent>>();
             factory.Setup(f => f.BuildAll<IHandleAsync<IEvent>>()).Returns(new[] { handler.Object });
+
             var bus = new EventAggregator(LogManager.GetLogger(nameof(EventAggregatorDispatchFixture)), factory.Object);
             handler.Setup(h => h.HandleAsync(It.IsAny<IEvent>())).Callback<IEvent>(message =>
             {
                 if (message is Outer)
                 {
-                    ready.Signal();
-                    publish.Wait();
-                    bus.PublishEvent(new Inner());
+                    outerHandlersStarted.Signal();
+                    allowNestedPublish.Wait();
+                    for (var i = 0; i < nestedPublishesPerHandler; i++)
+                    {
+                        bus.PublishEvent(new Inner());
+                    }
                 }
                 else if (message is Inner)
                 {
-                    delivered.Signal();
+                    innerHandlersCompleted.Signal();
                 }
             });
 
-            // Ensure a slow thread pool ramp-up cannot prevent the outer handlers from meeting.
             ThreadPool.GetMinThreads(out var workers, out var io);
             try
             {
@@ -57,15 +62,15 @@ namespace Chaptarr.Core.Test.Messaging
                     bus.PublishEvent(new Outer());
                 }
 
-                Assert.That(ready.Wait(timeout), Is.True, "Outer handlers did not occupy all slots");
-                publish.Set();
-                Assert.That(delivered.Wait(timeout), Is.True, "Nested dispatch stalled");
+                Assert.That(outerHandlersStarted.Wait(timeout), Is.True, "Outer handlers did not occupy all dispatch slots");
+                allowNestedPublish.Set();
+                Assert.That(innerHandlersCompleted.Wait(timeout), Is.True, "Nested dispatch stalled during a burst");
                 bus.StopAsyncDispatch();
-                handler.Verify(h => h.HandleAsync(It.IsAny<Inner>()), Times.Exactly(slots));
+                handler.Verify(h => h.HandleAsync(It.IsAny<Inner>()), Times.Exactly(slots * nestedPublishesPerHandler));
             }
             finally
             {
-                publish.Set();
+                allowNestedPublish.Set();
                 ThreadPool.SetMinThreads(workers, io);
             }
         }
